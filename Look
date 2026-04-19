@@ -1,0 +1,871 @@
+
+local Players = game:GetService("Players")
+local CoreGui = game:GetService("CoreGui")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local HttpService = game:GetService("HttpService")
+local TweenService = game:GetService("TweenService")
+local Workspace = game:GetService("Workspace")
+local Camera = Workspace.CurrentCamera
+local LocalPlayer = Players.LocalPlayer
+
+
+local CONFIG = {
+    Colors = {
+        Background = Color3.fromRGB(8, 4, 18),
+        Container = Color3.fromRGB(15, 8, 30),
+        Accent = Color3.fromRGB(40, 15, 70),
+        Enabled = Color3.fromRGB(180, 80, 255),
+        Disabled = Color3.fromRGB(60, 20, 90),
+        Text = Color3.fromRGB(245, 230, 255),
+        Glow = Color3.fromRGB(160, 60, 255),
+        DarkPurple = Color3.fromRGB(25, 5, 45),
+        ActiveRed = Color3.fromRGB(140, 20, 40),
+        ActiveGlow = Color3.fromRGB(255, 60, 90),
+        ESP = {
+            Box = Color3.fromRGB(180, 80, 255),
+            Name = Color3.fromRGB(255, 255, 255),
+            Health = Color3.fromRGB(0, 255, 127),
+            Distance = Color3.fromRGB(200, 200, 200)
+        }
+    },
+    Settings = {
+        DefaultKeybind = Enum.KeyCode.RightControl,
+        LOCK_SPEED = 57.2,
+        LOCK_RADIUS = 70,
+        ESPRefreshRate = 0.03,
+        BatEquipDelay = 0.1,
+        SpinSpeed = 99
+    }
+}
+
+
+local State = {
+    Enabled = false,
+    Locked = false,
+    MenuOpen = false,
+    CurrentKeybind = CONFIG.Settings.DefaultKeybind,
+    TargetChar = nil,
+    BatConn = nil,
+    HeartbeatConn = nil,
+    ESPActive = false,
+    BatEquipped = false,
+    Att = nil, Lv = nil, Gyro = nil
+}
+
+
+local Saved = {}
+local ESPObjects = {}
+
+local function LoadConfig()
+    local success, data = pcall(function()
+        return HttpService:JSONDecode(readfile("FRHUB_Config.json"))
+    end)
+    if success and data then
+        Saved = data
+        if data.Keybind then State.CurrentKeybind = Enum.KeyCode[data.Keybind] end
+        State.ESPActive = data.ESPActive or false
+        if data.LOCK_SPEED then CONFIG.Settings.LOCK_SPEED = math.clamp(data.LOCK_SPEED, 40, 70) end
+        if data.SpinSpeed then CONFIG.Settings.SpinSpeed = data.SpinSpeed end
+    end
+end
+
+local function SaveConfig()
+    writefile("FRHUB_Config.json", HttpService:JSONEncode({
+        Keybind = tostring(State.CurrentKeybind):gsub("Enum.KeyCode.", ""),
+        LockPos = Saved.LockPos,
+        ESPActive = State.ESPActive,
+        LOCK_SPEED = CONFIG.Settings.LOCK_SPEED,
+        SpinSpeed = CONFIG.Settings.SpinSpeed
+    }))
+end
+
+
+local function tween(obj, props, dur)
+    TweenService:Create(obj, TweenInfo.new(dur or 0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), props):Play()
+end
+
+local function createNeonGradient(parent, c1, c2, speed)
+    local grad = Instance.new("UIGradient")
+    grad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, c1),
+        ColorSequenceKeypoint.new(0.5, c2),
+        ColorSequenceKeypoint.new(1, c1)
+    })
+    grad.Rotation = 0
+    grad.Parent = parent
+    local conn = RunService.Heartbeat:Connect(function()
+        grad.Rotation = (grad.Rotation + speed) % 360
+    end)
+    return grad, conn
+end
+
+local function addGlow(parent, color, thickness)
+    local glow = Instance.new("UIStroke")
+    glow.Color = color or CONFIG.Colors.Glow
+    glow.Thickness = thickness or 2
+    glow.Transparency = 0.4
+    glow.Parent = parent
+    return glow
+end
+
+local function clampTextToNumber(text, min, max, fallback)
+    local num = tonumber(text)
+    if not num then return fallback end
+    return math.clamp(math.floor(num), min, max)
+end
+
+
+local function getWeapon()
+    local c = LocalPlayer.Character
+    if not c then return nil end
+    for _, v in ipairs(c:GetChildren()) do
+        if v:IsA("Tool") and v.Name:lower():find("bat") then return v end
+    end
+    return c:FindFirstChildWhichIsA("Tool")
+end
+
+local function equipBatOnce()
+    if State.BatEquipped then return end
+    local c = LocalPlayer.Character
+    if not c then return end
+    local hum = c:FindFirstChild("Humanoid")
+    if not hum then return end
+    for _, v in ipairs(LocalPlayer.Backpack:GetChildren()) do
+        if v:IsA("Tool") and v.Name:lower():find("bat") then
+            hum:EquipTool(v)
+            State.BatEquipped = true
+            task.delay(CONFIG.Settings.BatEquipDelay, function()
+                State.BatEquipped = false
+            end)
+            return v
+        end
+    end
+    return nil
+end
+
+
+local function startAutoBat()
+    if State.BatConn then return end
+    equipBatOnce()
+    State.BatConn = RunService.Heartbeat:Connect(function()
+        local c = LocalPlayer.Character
+        local b = getWeapon()
+        if b and c and c:FindFirstChild("Humanoid") then
+            if b.Parent ~= c then
+                if not State.BatEquipped then equipBatOnce() end
+                return
+            end
+            b:Activate()
+        end
+    end)
+end
+
+local function stopAutoBat()
+    if State.BatConn then State.BatConn:Disconnect() State.BatConn = nil end
+    State.BatEquipped = false
+end
+
+
+local function createESP()
+    local esp = {
+        BoxOutline = Drawing.new("Square"),
+        BoxInline = Drawing.new("Square"),
+        Name = Drawing.new("Text"),
+        Distance = Drawing.new("Text"),
+        HealthBar = Drawing.new("Square"),
+        HealthBarOutline = Drawing.new("Square")
+    }
+    esp.BoxOutline.Thickness = 1
+    esp.BoxOutline.Filled = false
+    esp.BoxOutline.Color = Color3.fromRGB(0, 0, 0)
+    esp.BoxOutline.Transparency = 0.5
+    esp.BoxInline.Thickness = 1
+    esp.BoxInline.Filled = false
+    esp.BoxInline.Color = CONFIG.Colors.ESP.Box
+    esp.BoxInline.Transparency = 1
+    esp.Name.Size = 12
+    esp.Name.Center = true
+    esp.Name.Outline = true
+    esp.Name.Color = CONFIG.Colors.ESP.Name
+    esp.Name.Font = Drawing.Fonts.Plex
+    esp.Distance.Size = 11
+    esp.Distance.Center = true
+    esp.Distance.Outline = true
+    esp.Distance.Color = CONFIG.Colors.ESP.Distance
+    esp.Distance.Font = Drawing.Fonts.Plex
+    esp.HealthBar.Filled = true
+    esp.HealthBar.Thickness = 1
+    esp.HealthBarOutline.Filled = false
+    esp.HealthBarOutline.Thickness = 1
+    esp.HealthBarOutline.Color = Color3.fromRGB(0, 0, 0)
+    return esp
+end
+
+local function removeESP(player)
+    local esp = ESPObjects[player]
+    if esp then
+        for _, v in pairs(esp) do v:Remove() end
+        ESPObjects[player] = nil
+    end
+end
+
+local function updateESP()
+    if not State.ESPActive then
+        for _, esp in pairs(ESPObjects) do
+            for _, v in pairs(esp) do v.Visible = false end
+        end
+        return
+    end
+    for _, player in pairs(Players:GetPlayers()) do
+        if player == LocalPlayer then continue end
+        local char = player.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        local head = char and char:FindFirstChild("Head")
+        local hum = char and char:FindFirstChild("Humanoid")
+        if not ESPObjects[player] then ESPObjects[player] = createESP() end
+        local esp = ESPObjects[player]
+        if not char or not hrp or not head or not hum or hum.Health <= 0 then
+            for _, v in pairs(esp) do v.Visible = false end
+            continue
+        end
+        local headPos = Camera:WorldToViewportPoint(head.Position + Vector3.new(0, 0.5, 0))
+        local rootPos = Camera:WorldToViewportPoint(hrp.Position - Vector3.new(0, 2.5, 0))
+        if not headPos or not rootPos then
+            for _, v in pairs(esp) do v.Visible = false end
+            continue
+        end
+        local height = math.abs(rootPos.Y - headPos.Y)
+        local width = height * 0.5
+        if height < 10 then
+            for _, v in pairs(esp) do v.Visible = false end
+            continue
+        end
+        local posX = headPos.X - width / 2
+        local posY = headPos.Y
+        esp.BoxOutline.Size = Vector2.new(width + 2, height + 2)
+        esp.BoxOutline.Position = Vector2.new(posX - 1, posY - 1)
+        esp.BoxOutline.Visible = true
+        esp.BoxInline.Size = Vector2.new(width, height)
+        esp.BoxInline.Position = Vector2.new(posX, posY)
+        esp.BoxInline.Visible = true
+        esp.Name.Text = player.Name
+        esp.Name.Position = Vector2.new(headPos.X, posY - 16)
+        esp.Name.Visible = true
+        local hpPercent = hum.Health / hum.MaxHealth
+        local barHeight = height * hpPercent
+        esp.HealthBarOutline.Size = Vector2.new(4, height + 2)
+        esp.HealthBarOutline.Position = Vector2.new(posX - 8, posY - 1)
+        esp.HealthBarOutline.Visible = true
+        esp.HealthBar.Size = Vector2.new(2, barHeight)
+        esp.HealthBar.Position = Vector2.new(posX - 7, posY + height - barHeight)
+        esp.HealthBar.Color = Color3.fromRGB(255 * (1 - hpPercent), 255 * hpPercent, 0)
+        esp.HealthBar.Visible = true
+        local localHRP = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+        local dist = localHRP and math.floor((hrp.Position - localHRP.Position).Magnitude) or 0
+        esp.Distance.Text = tostring(dist) .. "m"
+        esp.Distance.Position = Vector2.new(headPos.X, posY + height + 3)
+        esp.Distance.Visible = true
+    end
+end
+
+local function startESP()
+    pcall(function() RunService:UnbindFromRenderStep("FRHUB_ESP") end)
+    RunService:BindToRenderStep("FRHUB_ESP", 200, updateESP)
+end
+
+local function stopESP()
+    pcall(function() RunService:UnbindFromRenderStep("FRHUB_ESP") end)
+    for player, _ in pairs(ESPObjects) do removeESP(player) end
+    ESPObjects = {}
+end
+
+Players.PlayerRemoving:Connect(function(player)
+    removeESP(player)
+end)
+
+
+local function getNearestPlayer()
+    local char = LocalPlayer.Character
+    if not char then return nil end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return nil end
+    local nearest, nearestDist = nil, CONFIG.Settings.LOCK_RADIUS
+    for _, p in pairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer then
+            local pc = p.Character
+            local phrp = pc and pc:FindFirstChild("HumanoidRootPart")
+            if phrp then
+                local d = (phrp.Position - hrp.Position).Magnitude
+                if d <= nearestDist then nearest = pc nearestDist = d end
+            end
+        end
+    end
+    return nearest
+end
+
+local function startFollowPhysics()
+    if State.HeartbeatConn then State.HeartbeatConn:Disconnect() end
+    local char = LocalPlayer.Character
+    if not char then return end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+    State.Att = Instance.new("Attachment", hrp)
+    State.Lv = Instance.new("LinearVelocity", hrp)
+    State.Lv.Attachment0 = State.Att
+    State.Lv.MaxForce = 50000
+    State.Lv.RelativeTo = Enum.ActuatorRelativeTo.World
+    State.Lv.Enabled = false
+    State.Gyro = Instance.new("AlignOrientation", hrp)
+    State.Gyro.Attachment0 = State.Att
+    State.Gyro.MaxTorque = 50000
+    State.Gyro.Responsiveness = 120
+    State.Gyro.Enabled = false
+    State.HeartbeatConn = RunService.Heartbeat:Connect(function()
+        local character = LocalPlayer.Character
+        if not character then return end
+        local hrp = character:FindFirstChild("HumanoidRootPart")
+        if not hrp then return end
+        if not State.Enabled or not State.Locked then
+            if State.Lv then State.Lv.Enabled = false end
+            if State.Gyro then State.Gyro.Enabled = false end
+            hrp.AssemblyAngularVelocity = Vector3.zero
+            return
+        end
+        hrp.AssemblyAngularVelocity = Vector3.new(0, CONFIG.Settings.SpinSpeed, 0)
+        if not State.TargetChar or not State.TargetChar.Parent then
+            State.TargetChar = getNearestPlayer()
+            return
+        end
+        local trgHRP = State.TargetChar:FindFirstChild("HumanoidRootPart")
+        if not trgHRP then
+            State.TargetChar = getNearestPlayer()
+            return
+        end
+        State.Lv.Enabled = true
+        State.Gyro.Enabled = true
+        local frontPos = trgHRP.Position + trgHRP.CFrame.LookVector * 2.2
+        local dir = frontPos - hrp.Position
+        if dir.Magnitude > 0.5 then
+            State.Lv.VectorVelocity = dir.Unit * CONFIG.Settings.LOCK_SPEED
+        else
+            State.Lv.VectorVelocity = Vector3.zero
+        end
+        State.Gyro.CFrame = CFrame.lookAt(hrp.Position, frontPos)
+    end)
+end
+
+local function stopFollowPhysics()
+    if State.HeartbeatConn then State.HeartbeatConn:Disconnect() State.HeartbeatConn = nil end
+    if State.Lv then State.Lv:Destroy() State.Lv = nil end
+    if State.Gyro then State.Gyro:Destroy() State.Gyro = nil end
+    if State.Att then State.Att:Destroy() State.Att = nil end
+    local c = LocalPlayer.Character
+    if c then
+        local hrp = c:FindFirstChild("HumanoidRootPart")
+        if hrp then hrp.AssemblyAngularVelocity = Vector3.zero end
+    end
+    State.TargetChar = nil
+end
+
+
+local UI = {}
+
+local function buildUI()
+    UI.Gui = Instance.new("ScreenGui")
+    UI.Gui.Name = "FRHUB_LOCK_V6"
+    UI.Gui.ResetOnSpawn = false
+    UI.Gui.ZIndexBehavior = Enum.ZIndexBehavior.Global
+    UI.Gui.Parent = CoreGui
+    
+    UI.GlowFrame = Instance.new("Frame")
+    UI.GlowFrame.Name = "Glow"
+    UI.GlowFrame.Size = UDim2.new(0, 68, 0, 32)
+    UI.GlowFrame.BackgroundTransparency = 1
+    UI.GlowFrame.BorderSizePixel = 0
+    UI.GlowFrame.Parent = UI.Gui
+    
+    local glowStroke = Instance.new("UIStroke")
+    glowStroke.Color = CONFIG.Colors.Glow
+    glowStroke.Thickness = 3
+    glowStroke.Transparency = 0.6
+    glowStroke.Parent = UI.GlowFrame
+    
+    local glowCorner = Instance.new("UICorner")
+    glowCorner.CornerRadius = UDim.new(0, 8)
+    glowCorner.Parent = UI.GlowFrame
+    
+    UI.MainBtn = Instance.new("TextButton")
+    UI.MainBtn.Name = "Core"
+    UI.MainBtn.Size = UDim2.new(0, 60, 0, 24)
+    
+    local savedBtn = Saved.LockPos
+    if savedBtn then
+        UI.MainBtn.Position = UDim2.new(savedBtn.XS, savedBtn.XO, savedBtn.YS, savedBtn.YO)
+    else
+        UI.MainBtn.Position = UDim2.new(0.85, 0, 0.5, -12)
+    end
+    
+    UI.GlowFrame.Position = UDim2.new(UI.MainBtn.Position.X.Scale, UI.MainBtn.Position.X.Offset - 4, UI.MainBtn.Position.Y.Scale, UI.MainBtn.Position.Y.Offset - 4)
+    
+    UI.MainBtn.Text = "LOCK"
+    UI.MainBtn.Font = Enum.Font.GothamBold
+    UI.MainBtn.TextSize = 10
+    UI.MainBtn.TextColor3 = CONFIG.Colors.Text
+    UI.MainBtn.BackgroundColor3 = CONFIG.Colors.Container
+    UI.MainBtn.BorderSizePixel = 0
+    UI.MainBtn.AutoButtonColor = false
+    UI.MainBtn.Parent = UI.Gui
+    
+    createNeonGradient(UI.MainBtn, CONFIG.Colors.DarkPurple, CONFIG.Colors.Glow, 1.5)
+    
+    local corner1 = Instance.new("UICorner")
+    corner1.CornerRadius = UDim.new(0, 6)
+    corner1.Parent = UI.MainBtn
+    
+    addGlow(UI.MainBtn, CONFIG.Colors.Glow, 1.5)
+    
+    UI.Arrow = Instance.new("TextButton")
+    UI.Arrow.Size = UDim2.new(0, 14, 0, 14)
+    UI.Arrow.Position = UDim2.new(1, -16, 0, 5)
+    UI.Arrow.Text = "+"
+    UI.Arrow.Font = Enum.Font.GothamBold
+    UI.Arrow.TextSize = 10
+    UI.Arrow.TextColor3 = CONFIG.Colors.Glow
+    UI.Arrow.BackgroundTransparency = 1
+    UI.Arrow.Parent = UI.MainBtn
+    
+
+    UI.Menu = Instance.new("Frame")
+    UI.Menu.Name = "Menu"
+    UI.Menu.Size = UDim2.new(0, 160, 0, 148)
+    UI.Menu.Position = UDim2.new(0, 0, 1, 6)
+    UI.Menu.BackgroundColor3 = CONFIG.Colors.Background
+    UI.Menu.BorderSizePixel = 0
+    UI.Menu.Visible = false
+    UI.Menu.Parent = UI.MainBtn
+    
+    createNeonGradient(UI.Menu, CONFIG.Colors.Background, CONFIG.Colors.Accent, 0.8)
+    
+    local corner2 = Instance.new("UICorner")
+    corner2.CornerRadius = UDim.new(0, 8)
+    corner2.Parent = UI.Menu
+    
+    addGlow(UI.Menu, CONFIG.Colors.Glow, 1.2)
+    
+
+    UI.ToggleLock = Instance.new("Frame")
+    UI.ToggleLock.Size = UDim2.new(1, -16, 0, 22)
+    UI.ToggleLock.Position = UDim2.new(0, 8, 0, 8)
+    UI.ToggleLock.BackgroundColor3 = CONFIG.Colors.Accent
+    UI.ToggleLock.BorderSizePixel = 0
+    UI.ToggleLock.Parent = UI.Menu
+    
+    createNeonGradient(UI.ToggleLock, CONFIG.Colors.Accent, Color3.fromRGB(60, 25, 100), 2)
+    
+    local c6 = Instance.new("UICorner")
+    c6.CornerRadius = UDim.new(0, 4)
+    c6.Parent = UI.ToggleLock
+    
+    UI.LockLabel = Instance.new("TextLabel")
+    UI.LockLabel.Size = UDim2.new(1, -34, 1, 0)
+    UI.LockLabel.Position = UDim2.new(0, 6, 0, 0)
+    UI.LockLabel.BackgroundTransparency = 1
+    UI.LockLabel.Text = "LOCK + BAT"
+    UI.LockLabel.Font = Enum.Font.GothamBold
+    UI.LockLabel.TextSize = 9
+    UI.LockLabel.TextColor3 = CONFIG.Colors.Text
+    UI.LockLabel.TextXAlignment = Enum.TextXAlignment.Left
+    UI.LockLabel.Parent = UI.ToggleLock
+    
+    UI.LockIndicator = Instance.new("Frame")
+    UI.LockIndicator.Size = UDim2.new(0, 18, 0, 10)
+    UI.LockIndicator.Position = UDim2.new(1, -24, 0.5, -5)
+    UI.LockIndicator.BackgroundColor3 = CONFIG.Colors.Disabled
+    UI.LockIndicator.BorderSizePixel = 0
+    UI.LockIndicator.Parent = UI.ToggleLock
+    
+    local c7 = Instance.new("UICorner")
+    c7.CornerRadius = UDim.new(1, 0)
+    c7.Parent = UI.LockIndicator
+    
+    UI.LockBall = Instance.new("Frame")
+    UI.LockBall.Size = UDim2.new(0, 8, 0, 8)
+    UI.LockBall.Position = UDim2.new(0, 1, 0.5, -4)
+    UI.LockBall.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+    UI.LockBall.BorderSizePixel = 0
+    UI.LockBall.Parent = UI.LockIndicator
+    
+    local c8 = Instance.new("UICorner")
+    c8.CornerRadius = UDim.new(1, 0)
+    c8.Parent = UI.LockBall
+    
+
+    UI.ToggleESP = Instance.new("Frame")
+    UI.ToggleESP.Size = UDim2.new(1, -16, 0, 22)
+    UI.ToggleESP.Position = UDim2.new(0, 8, 0, 34)
+    UI.ToggleESP.BackgroundColor3 = CONFIG.Colors.Accent
+    UI.ToggleESP.BorderSizePixel = 0
+    UI.ToggleESP.Parent = UI.Menu
+    
+    createNeonGradient(UI.ToggleESP, CONFIG.Colors.Accent, Color3.fromRGB(60, 25, 100), 2)
+    
+    local c9 = Instance.new("UICorner")
+    c9.CornerRadius = UDim.new(0, 4)
+    c9.Parent = UI.ToggleESP
+    
+    UI.ESPLabel = Instance.new("TextLabel")
+    UI.ESPLabel.Size = UDim2.new(1, -34, 1, 0)
+    UI.ESPLabel.Position = UDim2.new(0, 6, 0, 0)
+    UI.ESPLabel.BackgroundTransparency = 1
+    UI.ESPLabel.Text = "PLAYER ESP"
+    UI.ESPLabel.Font = Enum.Font.GothamBold
+    UI.ESPLabel.TextSize = 9
+    UI.ESPLabel.TextColor3 = CONFIG.Colors.Text
+    UI.ESPLabel.TextXAlignment = Enum.TextXAlignment.Left
+    UI.ESPLabel.Parent = UI.ToggleESP
+    
+    UI.ESPIndicator = Instance.new("Frame")
+    UI.ESPIndicator.Size = UDim2.new(0, 18, 0, 10)
+    UI.ESPIndicator.Position = UDim2.new(1, -24, 0.5, -5)
+    UI.ESPIndicator.BackgroundColor3 = CONFIG.Colors.Disabled
+    UI.ESPIndicator.BorderSizePixel = 0
+    UI.ESPIndicator.Parent = UI.ToggleESP
+    
+    local c10 = Instance.new("UICorner")
+    c10.CornerRadius = UDim.new(1, 0)
+    c10.Parent = UI.ESPIndicator
+    
+    UI.ESPBall = Instance.new("Frame")
+    UI.ESPBall.Size = UDim2.new(0, 8, 0, 8)
+    UI.ESPBall.Position = UDim2.new(0, 1, 0.5, -4)
+    UI.ESPBall.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+    UI.ESPBall.BorderSizePixel = 0
+    UI.ESPBall.Parent = UI.ESPIndicator
+    
+    local c11 = Instance.new("UICorner")
+    c11.CornerRadius = UDim.new(1, 0)
+    c11.Parent = UI.ESPBall
+    
+
+    UI.SpeedRow = Instance.new("Frame")
+    UI.SpeedRow.Size = UDim2.new(1, -16, 0, 22)
+    UI.SpeedRow.Position = UDim2.new(0, 8, 0, 60)
+    UI.SpeedRow.BackgroundColor3 = CONFIG.Colors.Accent
+    UI.SpeedRow.BorderSizePixel = 0
+    UI.SpeedRow.Parent = UI.Menu
+    
+    createNeonGradient(UI.SpeedRow, CONFIG.Colors.Accent, Color3.fromRGB(60, 25, 100), 2)
+    
+    local cs1 = Instance.new("UICorner")
+    cs1.CornerRadius = UDim.new(0, 4)
+    cs1.Parent = UI.SpeedRow
+    
+    UI.SpeedLabel = Instance.new("TextLabel")
+    UI.SpeedLabel.Size = UDim2.new(0, 70, 1, 0)
+    UI.SpeedLabel.Position = UDim2.new(0, 6, 0, 0)
+    UI.SpeedLabel.BackgroundTransparency = 1
+    UI.SpeedLabel.Text = "SPEED"
+    UI.SpeedLabel.Font = Enum.Font.GothamBold
+    UI.SpeedLabel.TextSize = 9
+    UI.SpeedLabel.TextColor3 = CONFIG.Colors.Text
+    UI.SpeedLabel.TextXAlignment = Enum.TextXAlignment.Left
+    UI.SpeedLabel.Parent = UI.SpeedRow
+    
+    UI.SpeedBox = Instance.new("TextBox")
+    UI.SpeedBox.Size = UDim2.new(0, 40, 0, 16)
+    UI.SpeedBox.Position = UDim2.new(1, -50, 0.5, -8)
+    UI.SpeedBox.BackgroundColor3 = CONFIG.Colors.Background
+    UI.SpeedBox.BorderSizePixel = 0
+    UI.SpeedBox.Text = tostring(CONFIG.Settings.LOCK_SPEED)
+    UI.SpeedBox.Font = Enum.Font.GothamBold
+    UI.SpeedBox.TextSize = 9
+    UI.SpeedBox.TextColor3 = CONFIG.Colors.Glow
+    UI.SpeedBox.ClearTextOnFocus = false
+    UI.SpeedBox.Parent = UI.SpeedRow
+    
+    local csb1 = Instance.new("UICorner")
+    csb1.CornerRadius = UDim.new(0, 4)
+    csb1.Parent = UI.SpeedBox
+    
+
+    UI.SpinRow = Instance.new("Frame")
+    UI.SpinRow.Size = UDim2.new(1, -16, 0, 22)
+    UI.SpinRow.Position = UDim2.new(0, 8, 0, 86)
+    UI.SpinRow.BackgroundColor3 = CONFIG.Colors.Accent
+    UI.SpinRow.BorderSizePixel = 0
+    UI.SpinRow.Parent = UI.Menu
+    
+    createNeonGradient(UI.SpinRow, CONFIG.Colors.Accent, Color3.fromRGB(60, 25, 100), 2)
+    
+    local cs2 = Instance.new("UICorner")
+    cs2.CornerRadius = UDim.new(0, 4)
+    cs2.Parent = UI.SpinRow
+    
+    UI.SpinLabel = Instance.new("TextLabel")
+    UI.SpinLabel.Size = UDim2.new(0, 70, 1, 0)
+    UI.SpinLabel.Position = UDim2.new(0, 6, 0, 0)
+    UI.SpinLabel.BackgroundTransparency = 1
+    UI.SpinLabel.Text = "SPIN"
+    UI.SpinLabel.Font = Enum.Font.GothamBold
+    UI.SpinLabel.TextSize = 9
+    UI.SpinLabel.TextColor3 = CONFIG.Colors.Text
+    UI.SpinLabel.TextXAlignment = Enum.TextXAlignment.Left
+    UI.SpinLabel.Parent = UI.SpinRow
+    
+    UI.SpinBox = Instance.new("TextBox")
+    UI.SpinBox.Size = UDim2.new(0, 40, 0, 16)
+    UI.SpinBox.Position = UDim2.new(1, -50, 0.5, -8)
+    UI.SpinBox.BackgroundColor3 = CONFIG.Colors.Background
+    UI.SpinBox.BorderSizePixel = 0
+    UI.SpinBox.Text = tostring(CONFIG.Settings.SpinSpeed)
+    UI.SpinBox.Font = Enum.Font.GothamBold
+    UI.SpinBox.TextSize = 9
+    UI.SpinBox.TextColor3 = CONFIG.Colors.Glow
+    UI.SpinBox.ClearTextOnFocus = false
+    UI.SpinBox.Parent = UI.SpinRow
+    
+    local csb2 = Instance.new("UICorner")
+    csb2.CornerRadius = UDim.new(0, 4)
+    csb2.Parent = UI.SpinBox
+    
+
+    UI.SaveBtn = Instance.new("TextButton")
+    UI.SaveBtn.Size = UDim2.new(1, -16, 0, 18)
+    UI.SaveBtn.Position = UDim2.new(0, 8, 0, 112)
+    UI.SaveBtn.Text = "SAVE"
+    UI.SaveBtn.Font = Enum.Font.GothamBold
+    UI.SaveBtn.TextSize = 8
+    UI.SaveBtn.TextColor3 = CONFIG.Colors.Text
+    UI.SaveBtn.BackgroundColor3 = CONFIG.Colors.Accent
+    UI.SaveBtn.BorderSizePixel = 0
+    UI.SaveBtn.Parent = UI.Menu
+    
+    createNeonGradient(UI.SaveBtn, CONFIG.Colors.Accent, CONFIG.Colors.Glow, 3)
+    
+    local c12 = Instance.new("UICorner")
+    c12.CornerRadius = UDim.new(0, 4)
+    c12.Parent = UI.SaveBtn
+    
+    addGlow(UI.SaveBtn, CONFIG.Colors.Glow, 1)
+    
+
+    UI.LogoScreen = Instance.new("Frame")
+    UI.LogoScreen.Name = "Logo"
+    UI.LogoScreen.Size = UDim2.new(0, 220, 0, 130)
+    UI.LogoScreen.Position = UDim2.new(0.5, -110, 0.5, -65)
+    UI.LogoScreen.BackgroundColor3 = CONFIG.Colors.Background
+    UI.LogoScreen.BorderSizePixel = 0
+    UI.LogoScreen.Visible = false
+    UI.LogoScreen.ZIndex = 100
+    UI.LogoScreen.Parent = UI.Gui
+    
+    createNeonGradient(UI.LogoScreen, CONFIG.Colors.DarkPurple, CONFIG.Colors.Accent, 1)
+    
+    local logoCorner = Instance.new("UICorner")
+    logoCorner.CornerRadius = UDim.new(0, 12)
+    logoCorner.Parent = UI.LogoScreen
+    
+    addGlow(UI.LogoScreen, CONFIG.Colors.Glow, 2)
+    
+    UI.LogoText = Instance.new("TextLabel")
+    UI.LogoText.Size = UDim2.new(1, 0, 0, 45)
+    UI.LogoText.Position = UDim2.new(0, 0, 0, 20)
+    UI.LogoText.BackgroundTransparency = 1
+    UI.LogoText.Text = "FR HUB"
+    UI.LogoText.Font = Enum.Font.GothamBlack
+    UI.LogoText.TextSize = 36
+    UI.LogoText.TextColor3 = CONFIG.Colors.Glow
+    UI.LogoText.ZIndex = 101
+    UI.LogoText.Parent = UI.LogoScreen
+    
+    UI.BetaText = Instance.new("TextLabel")
+    UI.BetaText.Size = UDim2.new(1, 0, 0, 20)
+    UI.BetaText.Position = UDim2.new(0, 0, 0, 65)
+    UI.BetaText.BackgroundTransparency = 1
+    UI.BetaText.Text = "سكربت تجريبي"
+    UI.BetaText.Font = Enum.Font.GothamBold
+    UI.BetaText.TextSize = 14
+    UI.BetaText.TextColor3 = CONFIG.Colors.Text
+    UI.BetaText.ZIndex = 101
+    UI.BetaText.Parent = UI.LogoScreen
+    
+    UI.VersionText = Instance.new("TextLabel")
+    UI.VersionText.Size = UDim2.new(1, 0, 0, 15)
+    UI.VersionText.Position = UDim2.new(0, 0, 1, -25)
+    UI.VersionText.BackgroundTransparency = 1
+    UI.VersionText.Text = "v1 | المطور فارس"
+    UI.VersionText.Font = Enum.Font.Gotham
+    UI.VersionText.TextSize = 9
+    UI.VersionText.TextColor3 = Color3.fromRGB(150, 150, 150)
+    UI.VersionText.ZIndex = 101
+    UI.VersionText.Parent = UI.LogoScreen
+end
+
+
+local function updateToggleVisual(indicator, ball, enabled)
+    local targetColor = enabled and CONFIG.Colors.Enabled or CONFIG.Colors.Disabled
+    local targetPos = enabled and UDim2.new(1, -9, 0.5, -4) or UDim2.new(0, 1, 0.5, -4)
+    tween(indicator, {BackgroundColor3 = targetColor}, 0.15)
+    tween(ball, {Position = targetPos}, 0.15)
+end
+
+local function connectLogic()
+    local firstOpen = true
+    
+    UI.Arrow.MouseButton1Click:Connect(function()
+        State.MenuOpen = not State.MenuOpen
+        UI.Menu.Visible = State.MenuOpen
+        UI.Arrow.Text = State.MenuOpen and "-" or "+"
+        
+        if State.MenuOpen and firstOpen then
+            firstOpen = false
+            UI.LogoScreen.Visible = true
+            tween(UI.LogoScreen, {BackgroundTransparency = 0}, 0.3)
+            task.delay(2.5, function()
+                tween(UI.LogoScreen, {BackgroundTransparency = 1}, 0.5)
+                task.wait(0.5)
+                UI.LogoScreen.Visible = false
+            end)
+        end
+    end)
+    
+ 
+    local function setLock(enabled)
+        State.Locked = enabled
+        State.Enabled = enabled
+        
+        if enabled then
+            startAutoBat()
+            startFollowPhysics()
+            UI.MainBtn.BackgroundColor3 = CONFIG.Colors.ActiveRed
+            addGlow(UI.MainBtn, CONFIG.Colors.ActiveGlow, 2)
+            tween(UI.GlowFrame, {BackgroundTransparency = 0.6}, 0.2)
+            UI.GlowFrame:FindFirstChildOfClass("UIStroke").Color = CONFIG.Colors.ActiveGlow
+        else
+            stopAutoBat()
+            stopFollowPhysics()
+            UI.MainBtn.BackgroundColor3 = CONFIG.Colors.Container
+            addGlow(UI.MainBtn, CONFIG.Colors.Glow, 1.5)
+            tween(UI.GlowFrame, {BackgroundTransparency = 1}, 0.2)
+            UI.GlowFrame:FindFirstChildOfClass("UIStroke").Color = CONFIG.Colors.Glow
+        end
+        
+        updateToggleVisual(UI.LockIndicator, UI.LockBall, enabled)
+    end
+    
+    UI.ToggleLock.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            setLock(not State.Locked)
+        end
+    end)
+    
+    UI.MainBtn.MouseButton1Click:Connect(function()
+        if not UI.Menu.Visible then
+            setLock(not State.Locked)
+        end
+    end)
+    
+
+    local function setESP(enabled)
+        State.ESPActive = enabled
+        if enabled then startESP() else stopESP() end
+        updateToggleVisual(UI.ESPIndicator, UI.ESPBall, enabled)
+        SaveConfig()
+    end
+    
+    UI.ToggleESP.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            setESP(not State.ESPActive)
+        end
+    end)
+    
+
+    UI.SpeedBox.FocusLost:Connect(function()
+        local val = clampTextToNumber(UI.SpeedBox.Text, 40, 70, CONFIG.Settings.LOCK_SPEED)
+        CONFIG.Settings.LOCK_SPEED = val
+        UI.SpeedBox.Text = tostring(val)
+    end)
+    
+
+    UI.SpinBox.FocusLost:Connect(function()
+        local val = tonumber(UI.SpinBox.Text)
+        if not val then
+            UI.SpinBox.Text = tostring(CONFIG.Settings.SpinSpeed)
+            return
+        end
+        CONFIG.Settings.SpinSpeed = val
+        UI.SpinBox.Text = tostring(val)
+    end)
+    
+
+    UI.SaveBtn.MouseButton1Click:Connect(function()
+        local pos = UI.MainBtn.Position
+        Saved.LockPos = {XS = pos.X.Scale, XO = pos.X.Offset, YS = pos.Y.Scale, YO = pos.Y.Offset}
+        SaveConfig()
+        UI.SaveBtn.Text = "SAVED!"
+        task.delay(1, function() UI.SaveBtn.Text = "SAVE" end)
+    end)
+    
+
+    UserInputService.InputBegan:Connect(function(input, gpe)
+        if gpe then return end
+        if input.KeyCode == State.CurrentKeybind then
+            UI.Gui.Enabled = not UI.Gui.Enabled
+        end
+    end)
+    
+    
+    local dragging, dragInput, dragStart, startPos
+    
+    local function updateDrag(input)
+        local delta = input.Position - dragStart
+        UI.MainBtn.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        UI.GlowFrame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X - 4, startPos.Y.Scale, startPos.Y.Offset + delta.Y - 4)
+    end
+    
+    UI.MainBtn.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = UI.MainBtn.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then dragging = false end
+            end)
+        end
+    end)
+    
+    UI.MainBtn.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+            dragInput = input
+        end
+    end)
+    
+    UserInputService.InputChanged:Connect(function(input)
+        if input == dragInput and dragging then updateDrag(input) end
+    end)
+    
+ 
+    LocalPlayer.CharacterAdded:Connect(function()
+        State.BatEquipped = false
+        if State.Locked then
+            task.wait(0.5)
+            startFollowPhysics()
+            if not State.BatConn then startAutoBat() end
+        end
+    end)
+end
+
+
+local function init()
+    pcall(LoadConfig)
+    buildUI()
+    connectLogic()
+    
+    if State.ESPActive then
+        updateToggleVisual(UI.ESPIndicator, UI.ESPBall, true)
+        startESP()
+    end
+end
+
+init()
